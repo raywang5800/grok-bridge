@@ -1,0 +1,7 @@
+{
+  "name": "grok-bridge",
+  "version": "0.1.1",
+  "description": "Continue local Grok CLI sessions in Grok Build Desktop on macOS. Independent skill for the grok-bridge companion CLI.",
+  "homepage": "https://github.com/raywang5800/grok-bridge",
+  "license": "MIT"
+}

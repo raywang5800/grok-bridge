@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+import {parseArgs} from 'node:util';
+import {randomUUID,createHash} from 'node:crypto';
+import {execFileSync,spawnSync} from 'node:child_process';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import {connect,sync} from './host.mjs';
+import {personal,stage,privateHost,snapshot} from './stage.mjs';
+
+process.umask(0o077);
+const {values:o,positionals:[op]}=parseArgs({allowPositionals:true,options:{
+ ...Object.fromEntries(['repo','id','title','request','model','effort','source','socket'].map(k=>[k,{type:'string'}])),
+ 'no-tools':{type:'boolean'},help:{type:'boolean'}
+}});
+if(!op || o.help){
+ console.log('grok-bridge <status|read|import|new|send|recover> --repo DIR [--id UUID] [--title NAME]\nnew/send read the prompt on stdin. Supply --request UNIQUE_KEY [--model ID --effort high --no-tools].\nimport uses the original CLI session.\nrecover --request KEY checks a saved reply and never calls the model.');
+ process.exit(0);
+}
+const json=file=>JSON.parse(fs.readFileSync(file));
+const root=path.join(os.homedir(),'.local/state/grok-bridge');
+const digest=s=>createHash('sha256').update(s).digest('hex');
+const print=x=>console.log(JSON.stringify(x));
+const request=o.request && path.join(root,digest(o.request)+'.json');
+function saveReceipt(receipt){
+ fs.writeFileSync(request+'.tmp',JSON.stringify(receipt));
+ fs.renameSync(request+'.tmp',request);
+}
+const grokEnv=tmp=>({...process.env,GROK_HOME:tmp,GROK_AUTH_PATH:process.env.GROK_AUTH_PATH || personal+'/auth.json',GIT_TERMINAL_PROMPT:'0',NO_COLOR:'1',MOLTEN_GLASS_NO_WORKER:'1'});
+async function main(){
+ if(!o.repo)throw new Error('Specify the exact repository with --repo');
+ const repo=fs.realpathSync(o.repo);
+ const sending=op==='new'||op==='send';
+ const prior=request && fs.existsSync(request)?json(request):null;
+ if((sending || op==='recover') && !request)throw new Error('--request required');
+ if(op==='recover' && !prior)throw new Error('Unknown request');
+ const id=op==='new'?(prior?.id || randomUUID()):o.id || prior?.id;
+ if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))throw new Error('Use a local session UUID');
+ const prompt=sending?fs.readFileSync(0,'utf8').trim():'';
+ if(sending && !prompt)throw new Error('Expected a message on stdin');
+ const signature=digest(JSON.stringify([op,id,repo,prompt,o.model,o.effort,o.title,o['no-tools']]));
+ if(prior && (prior.id!==id || prior.repo!==repo || sending && prior.signature!==signature))throw new Error('Request key already used for different input');
+ if(prior && (sending || op==='recover' && (prior.synced || prior.complete))){
+   // Older receipts only attested to synchronization. Do not infer a valid reply.
+   const {synced=prior.complete,replyValid,configurationVerified,turns,usage}=prior;
+   const complete=!!(synced && replyValid && configurationVerified);
+   print({id,duplicate:true,synced,replyValid,configurationVerified,complete,turns,usage});
+   if(!complete)process.exitCode=2;
+   return;
+ }
+ const socket=o.socket || personal+'/agent-host-daemon/daemon.sock';
+ if(!fs.statSync(socket).isSocket())throw new Error('Start Grok Build Desktop first');
+ const desk=connect(socket,id,repo);
+ let tmp,lock;
+ const native=personal+'/agent-host/sessions/'+id;
+ async function liveCLI(action){
+   const owners=spawnSync('lsof',['-t',native+'/session.sqlite'],{encoding:'utf8'});
+   if(!fs.existsSync(native+'/session.sqlite') || owners.status!==1 || owners.stdout)
+     throw new Error('CLI session missing or busy. Check it with grok export.');
+   if(fs.existsSync(personal+'/agent-host/daemon.sock'))throw new Error('CLI service already running. Close any active CLI first.');
+   return privateHost(tmp,id,repo,action,personal+'/agent-host');
+ }
+ try{
+   if(op==='status'){
+     const row=await desk.info();
+     print({id,repo,title:row.title,status:row.status,queued:row.queuedTurnIds?.length||0,archived:!!row.marks?.isArchived,model:row.requestedModel,turns:(await desk.history()).turns.length});
+     return;
+   }
+   if(op==='read'){
+     tmp=stage();
+     await privateHost(tmp,id,repo,cli=>sync(desk,cli));
+     const r=spawnSync('grok',['export',id],{cwd:repo,env:grokEnv(tmp),stdio:['ignore','inherit','inherit']});
+     if(r.status!==0)throw new Error('Grok export unsuccessful');
+     return;
+   }
+   if(!sending && !['recover','import'].includes(op))throw new Error('Unknown command');
+   fs.mkdirSync(root,{recursive:true,mode:0o700});
+   const key=path.join(root,id+'.lock');
+   fs.writeFileSync(key,String(process.pid),{flag:'wx'});lock=key;
+   if(op==='import'){
+     const source=path.resolve(o.source || personal+'/agent-host/sessions');
+     const file=path.join(source,id,'session.sqlite');
+     const active=spawnSync('lsof',['-t',file],{encoding:'utf8'});
+     if(active.status!==1 || active.stdout)throw new Error('CLI database is open, or could not check its owner');
+     const before=fs.statSync(file);
+     tmp=stage();
+     const meta=await snapshot(source,tmp,id);
+     const [original]=meta.workspacePaths;
+     if(original!==repo)throw new Error('CLI workspace mismatch. Verify the source directory before importing.');
+     const turns=await privateHost(tmp,id,original,async cli=>{
+       await cli.ready();
+       if(fs.statSync(file).mtimeMs!==before.mtimeMs)throw new Error('CLI history changed');
+       return sync(cli,desk,{title:o.title});
+     });
+     print({id,repo,title:(await desk.info()).title,turns:turns.length,mode:'import',sourceUnchanged:fs.statSync(file).mtimeMs===before.mtimeMs});
+     return;
+   }
+   let rec=prior,result;
+   if(!sending && !rec.turnProof)throw new Error('No saved turn evidence. Inspect both histories manually. Do not resend.');
+   tmp=stage();
+   if(sending){
+     const newSession=op==='new';
+     if(newSession && (await desk.exists() || fs.existsSync(native)))throw new Error('Local ID already used');
+     const model=newSession?null:(await desk.ready()).requestedModel;
+     const stored=native+'/grok-session-effort';
+     const [cliModel,cliEffort]=!newSession && fs.existsSync(stored)?fs.readFileSync(stored,'utf8').trim().split('\n'):[];
+     const modelId=o.model || model?.modelId || cliModel || 'grok-4.6';
+     const effort=o.effort || model?.parameters?.find(p=>p.id==='reasoning_effort')?.value || (modelId===cliModel && cliEffort) || 'high';
+     const env={...process.env,GIT_TERMINAL_PROMPT:'0',NO_COLOR:'1'};
+     const inspect=JSON.parse(execFileSync('grok',['inspect','--json'],{cwd:repo,env,stdio:['ignore','pipe','pipe']}));
+     if(fs.realpathSync(inspect.projectRoot)!==repo)throw new Error('Unexpected repository root');
+     const base=newSession?[]:await liveCLI(async cli=>{
+       const original=(await desk.history()).turns;
+       await sync(desk,cli);
+       return original;
+     });
+     if(!newSession){
+       await desk.ready();
+       if(JSON.stringify((await desk.history()).turns)!==JSON.stringify(base))throw new Error('Desktop changed during the pull, no CLI prompt sent.');
+     }
+     const args=[newSession?'--session-id':'--resume',id,'--model',modelId,'--reasoning-effort',effort,'--permission-mode','dontAsk','--tools','Read','--deny','mcp__*','--no-subagents','--no-memory','--disable-web-search'];
+     if(o['no-tools'])args.push('--deny','Read','--max-turns','1');
+     fs.writeFileSync(tmp+'/prompt.txt',prompt);
+     rec={signature,id,repo,base,modelId,effort,title:o.title,synced:false,complete:false,at:new Date()};
+     fs.writeFileSync(request,JSON.stringify(rec),{flag:'wx'});
+     const r=spawnSync('grok',[...args,'--output-format','json','--prompt-file',tmp+'/prompt.txt'],{cwd:repo,env,encoding:'utf8',maxBuffer:32*1024*1024});
+     if(r.status!==0){
+       const failure=r.stderr?.split('\n').find(x=>/error:|failed to|invalid /i.test(x));
+       throw new Error('CLI stopped. Check the original request before recovery. Do not resend. '+(failure||'').slice(0,150));
+     }
+     const answer=JSON.parse(r.stdout);
+     if(answer.sessionId!==id || answer.is_error || !answer.stopReason || answer.stopReason==='error')
+       throw new Error('CLI response unconfirmed. Inspect the original history. Do not resend.');
+     rec.usage=answer.usage;rec.stop=answer.stopReason;
+     result=answer.result;
+     rec.replyValid=rec.stop==='end_turn' && typeof result==='string' && !!result.trim();
+     const effortFile=native+'/grok-session-effort';
+     if(fs.existsSync(effortFile)){
+       [rec.actualModel,rec.actualEffort]=fs.readFileSync(effortFile,'utf8').trim().split('\n');
+     }
+     rec.configurationVerified=rec.actualModel===modelId && rec.actualEffort===effort;
+   }
+   const turns=await liveCLI(async cli=>{
+     await cli.ready();
+     const sourceTurns=(await cli.history()).turns;
+     if(sourceTurns.length!==rec.base.length+1 || !sourceTurns.at(-1))
+       throw new Error('Could not verify one new turn. Inspect both histories. Do not resend.');
+     // Bind this request to the exact CLI turn references before any desktop write.
+     const proof=digest(JSON.stringify([o.request,rec.signature,id,repo,rec.base,sourceTurns]));
+     if(sending){
+       rec.turnProof=proof;
+       saveReceipt(rec);
+     }else if(proof!==rec.turnProof){
+       throw new Error('Saved request and CLI history do not match. Do not resend.');
+     }
+     const saved=await sync(cli,desk,{title:rec.title,expected:rec.base,sourceTurns});
+     if(rec.title && !rec.base.length)await cli.title(rec.title);
+     return saved;
+   });
+   const row=await desk.ready();
+   const {base,...receipt}=rec;
+   Object.assign(receipt,{synced:true,complete:rec.replyValid && rec.configurationVerified,turns:turns.length,title:row.title,desktopModel:row.requestedModel});
+   saveReceipt(receipt);
+   print({...receipt,result});
+   if(!receipt.complete){
+     console.error('History synced. Reply or model settings unverified. Inspect the receipt. Do not resend.');
+     process.exitCode=2;
+   }
+ } finally {
+   desk.close();
+   if(lock)fs.unlinkSync(lock);
+   if(tmp)fs.rmSync(tmp,{recursive:true,force:true});
+   if(request && fs.existsSync(request) && !json(request).synced)console.error('Pending request. Inspect before recovery. Do not resend:',id);
+ }
+}
+main().catch(err=>{console.error(err.message.slice(0,350));process.exitCode=1});
