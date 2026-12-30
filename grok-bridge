@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import {parseArgs} from 'node:util';
+import {parseArgs,isDeepStrictEqual as equal} from 'node:util';
 import {randomUUID,createHash} from 'node:crypto';
 import {execFileSync,spawnSync} from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import {connect,sync} from './host.mjs';
+import {connect,sync,matchesRequest} from './host.mjs';
 import {personal,stage,privateHost,snapshot} from './stage.mjs';
 
 process.umask(0o077);
@@ -20,6 +20,7 @@ if(!op || o.help){
 const json=file=>JSON.parse(fs.readFileSync(file));
 const root=path.join(os.homedir(),'.local/state/grok-bridge');
 const digest=s=>createHash('sha256').update(s).digest('hex');
+const context=h=>[h.rootPromptMessagesJson,h.summaryArchives].map(refs=>digest(JSON.stringify(refs??[])));
 const print=x=>console.log(JSON.stringify(x));
 const request=o.request && path.join(root,digest(o.request)+'.json');
 function saveReceipt(receipt){
@@ -40,11 +41,13 @@ async function main(){
  if(sending && !prompt)throw new Error('Expected a message on stdin');
  const signature=digest(JSON.stringify([op,id,repo,prompt,o.model,o.effort,o.title,o['no-tools']]));
  if(prior && (prior.id!==id || prior.repo!==repo || sending && prior.signature!==signature))throw new Error('Request key already used for different input');
- if(prior && (sending || op==='recover' && (prior.synced || prior.complete))){
+ const confirmed=op==='recover' && (prior?.synced||prior?.complete);
+ if(prior && (sending || confirmed && (!prior.turnProof||!prior.contextProof))){
    // Older receipts only attested to synchronization. Do not infer a valid reply.
    const {synced=prior.complete,replyValid,configurationVerified,turns,usage}=prior;
-   const complete=!!(synced && replyValid && configurationVerified);
-   print({id,duplicate:true,synced,replyValid,configurationVerified,complete,turns,usage});
+   const complete=!!(synced && replyValid && configurationVerified && prior.turnProof && prior.contextProof);
+   print({id,duplicate:true,synced,replyValid,configurationVerified,complete,turns,usage,
+     failure:prior.failure,syncFailure:prior.syncFailure,hasTurnProof:!!prior.turnProof});
    if(!complete)process.exitCode=2;
    return;
  }
@@ -97,7 +100,19 @@ async function main(){
    }
    let rec=prior,result;
    if(!sending && !rec.turnProof)throw new Error('No saved turn evidence. Inspect both histories manually. Do not resend.');
+   if(!sending && (!rec.contextProof || !rec.baseContext))throw new Error('Missing original context evidence. Inspect both histories. Do not resend.');
+   if(confirmed){
+     await desk.ready();
+     const {turns}=await desk.history();
+     if(turns.length!==rec.turns)throw new Error('Desktop moved past the saved request or lost a turn. Do not resend.');
+     rec.base=turns.slice(0,-1);
+   }
    tmp=stage();
+   // Use one transcript directory for host permissions and for verifying
+   // the native segment links in a summary, including on recovery.
+   const slug=repo.replace(/[^a-zA-Z0-9]+/g,'-').replace(/^-|-$/g,'');
+   const folder=!slug?digest(repo).slice(0,7):slug.length<=255?slug:slug.slice(-238).replace(/^-+/,'')+'-'+digest(repo).slice(0,16);
+   const dir=path.resolve(personal,'agent-host/projects',folder,'agent-transcripts',id,'compaction');
    if(sending){
      const newSession=op==='new';
      if(newSession && (await desk.exists() || fs.existsSync(native)))throw new Error('Local ID already used');
@@ -109,59 +124,120 @@ async function main(){
      const env={...process.env,GIT_TERMINAL_PROMPT:'0',NO_COLOR:'1'};
      const inspect=JSON.parse(execFileSync('grok',['inspect','--json'],{cwd:repo,env,stdio:['ignore','pipe','pipe']}));
      if(fs.realpathSync(inspect.projectRoot)!==repo)throw new Error('Unexpected repository root');
-     const base=newSession?[]:await liveCLI(async cli=>{
-       const original=(await desk.history()).turns;
+     const original=newSession?{turns:[]}:await liveCLI(async cli=>{
+       const original=await desk.history();
        await sync(desk,cli);
        return original;
      });
+     const base=original.turns;
      if(!newSession){
        await desk.ready();
-       if(JSON.stringify((await desk.history()).turns)!==JSON.stringify(base))throw new Error('Desktop changed during the pull, no CLI prompt sent.');
+       const current=await desk.history();
+       if(!equal(current.turns,base)||!equal(context(current),context(original)))throw new Error('Desktop changed during the pull, no CLI prompt sent.');
      }
      const args=[newSession?'--session-id':'--resume',id,'--model',modelId,'--reasoning-effort',effort,'--permission-mode','dontAsk','--tools','Read','--deny','mcp__*','--no-subagents','--no-memory','--disable-web-search'];
-     if(o['no-tools'])args.push('--deny','Read','--max-turns','1');
+     // The host (not the model) persists a transcript segment and its index
+     // through the edit permission checker. Use its resolved project slug.
+     if(/[\\*?[\]{}()\n\r]/.test(dir)||repo===dir||dir.startsWith(repo+path.sep))
+       throw new Error('Cannot scope the transcript write rules outside this workspace.');
+     for(const name of ['segment_[0-9][0-9][0-9].md','INDEX.md'])args.push('--allow','Write('+dir+'/'+name+')');
+     // Keep the whole input inline. Offloaded text would require a forbidden Read.
+     if(o['no-tools'])args.push('--deny','Read','--max-turns','1','--verbatim');
      fs.writeFileSync(tmp+'/prompt.txt',prompt);
-     rec={signature,id,repo,base,modelId,effort,title:o.title,synced:false,complete:false,at:new Date()};
+     rec={signature,id,repo,base,baseContext:context(original),modelId,effort,title:o.title,synced:false,complete:false,at:new Date()};
      fs.writeFileSync(request,JSON.stringify(rec),{flag:'wx'});
      const r=spawnSync('grok',[...args,'--output-format','json','--prompt-file',tmp+'/prompt.txt'],{cwd:repo,env,encoding:'utf8',maxBuffer:32*1024*1024});
-     if(r.status!==0){
-       const failure=r.stderr?.split('\n').find(x=>/error:|failed to|invalid /i.test(x));
-       throw new Error('CLI stopped. Check the original request before recovery. Do not resend. '+(failure||'').slice(0,150));
+     // A nonzero exit can still carry a structured result. Never persist raw
+     // stderr or an untrusted response body in the receipt.
+     let answer;
+     try{answer=JSON.parse(r.stdout)}catch(err){if(!(err instanceof SyntaxError))throw err}
+     const same=answer?.sessionId===id;
+     if((r.status!==0 || answer?.is_error) && (['max_turn_requests','max_turns'].includes(answer?.stopReason) || /max turns reached/i.test(r.stderr)))
+       rec.failure='max_turns';
+     else if(r.status!==0)rec.failure='cli_exit';
+     else if(!same || answer.is_error || !answer.stopReason || answer.stopReason==='error')
+       rec.failure='cli_unconfirmed';
+     if(rec.failure){
+       rec.replyValid=false;
+       rec.exitCode=r.status;
+       if(!same || typeof answer.requestId!=='string' || !answer.requestId){
+         rec.syncFailure='missing_evidence';
+         saveReceipt(rec);
+         throw new Error(rec.failure+': No matching native request ID. Inspect both histories. Do not resend.');
+       }
+       rec.nativeRequestId=answer.requestId;
      }
-     const answer=JSON.parse(r.stdout);
-     if(answer.sessionId!==id || answer.is_error || !answer.stopReason || answer.stopReason==='error')
-       throw new Error('CLI response unconfirmed. Inspect the original history. Do not resend.');
      rec.usage=answer.usage;rec.stop=answer.stopReason;
      result=answer.result;
-     rec.replyValid=rec.stop==='end_turn' && typeof result==='string' && !!result.trim();
+     rec.replyValid=!rec.failure && rec.stop==='end_turn' && typeof result==='string' && !!result.trim();
      const effortFile=native+'/grok-session-effort';
      if(fs.existsSync(effortFile)){
        [rec.actualModel,rec.actualEffort]=fs.readFileSync(effortFile,'utf8').trim().split('\n');
      }
      rec.configurationVerified=rec.actualModel===modelId && rec.actualEffort===effort;
+     saveReceipt(rec);
    }
    const turns=await liveCLI(async cli=>{
      await cli.ready();
-     const sourceTurns=(await cli.history()).turns;
+     const source=await cli.history(),sourceTurns=source.turns;
      if(sourceTurns.length!==rec.base.length+1 || !sourceTurns.at(-1))
-       throw new Error('Could not verify one new turn. Inspect both histories. Do not resend.');
+       throw new Error('Could not verify one new turn. Inspect both histories. Do not resend.',{cause:'turn_count'});
      // Bind this request to the exact CLI turn references before any desktop write.
      const proof=digest(JSON.stringify([o.request,rec.signature,id,repo,rec.base,sourceTurns]));
+     const sourceContext=context(source);
+     const contextProof=digest(JSON.stringify([proof,rec.baseContext,sourceContext]));
      if(sending){
+       if(rec.failure && !await matchesRequest(cli,sourceTurns.at(-1),rec.nativeRequestId))
+         throw new Error('Native request does not match the new turn. Do not resend.',{cause:'request_mismatch'});
        rec.turnProof=proof;
+       rec.contextProof=contextProof;
        saveReceipt(rec);
-     }else if(proof!==rec.turnProof){
-       throw new Error('Saved request and CLI history do not match. Do not resend.');
+       if(rec.failure)throw new Error(rec.failure+': Incomplete turn recorded. Inspect before using recover with the same key. Do not resend.');
+     }else if(proof!==rec.turnProof || contextProof!==rec.contextProof){
+       throw new Error('Saved request and CLI history do not match. Do not resend.',{cause:'history_changed'});
      }
-     const saved=await sync(cli,desk,{title:rec.title,expected:rec.base,sourceTurns});
-     if(rec.title && !rec.base.length)await cli.title(rec.title);
+     // On an interrupted write the destination must be exactly where it
+     // started, or exactly where the original request should have ended.
+     const verifyContext=(incoming,previous,already)=>{
+       const target=already?[sourceContext[0],rec.base.length?rec.baseContext[1]:sourceContext[1]]:rec.baseContext;
+       if((confirmed&&!already)||!equal(context(incoming),sourceContext)||!equal(context(previous),target))
+         throw new Error('Saved request context or local archives differ. Do not resend.',{cause:'history_changed'});
+     };
+     let interruption;
+     if(!sending && rec.stop==='cancelled' && rec.failure==='cli_unconfirmed' && rec.replyValid===false && source.summaryArchives?.length){
+       const log=personal+'/logs/unified.jsonl';
+       interruption=rec.interruption;
+       if(!confirmed){
+         const event=fs.existsSync(log)&&fs.readFileSync(log,'utf8').split('\n')
+           .filter(line=>line.includes(rec.nativeRequestId)&&line.includes('agent-host live turn settled'))
+           .map(line=>JSON.parse(line)).findLast(e=>e.sid===id && e.src==='grok-pager' && e.msg==='agent-host live turn settled' &&
+             e.ctx?.turn_id===source.lastRun?.runId && e.ctx.prompt_id==='Some('+JSON.stringify(rec.nativeRequestId)+')');
+         if(event?.ctx?.outcome!=='Interrupted'||!Number.isFinite(Date.parse(event.ts))||
+            !await matchesRequest(cli,sourceTurns.at(-1),rec.nativeRequestId))
+           throw new Error('Missing matching cancellation evidence. Do not resend.',{cause:'missing_evidence'});
+         rec.interruption=interruption={runId:event.ctx.turn_id,finishedAtMs:String(Date.parse(event.ts))};
+       }
+     }
+     const saved=await sync(cli,desk,{title:confirmed?undefined:rec.title,expected:rec.base,sourceTurns,verifyContext,interruption,compactionDir:dir});
+     if(!confirmed && rec.title && !rec.base.length)await cli.title(rec.title);
      return saved;
+   }).catch(err=>{
+     if(confirmed)throw err;
+     rec.syncFailure=typeof err.cause==='string'?err.cause:(rec.turnProof?'sync_pending':'missing_evidence');
+     saveReceipt(rec);
+     throw err;
    });
    const row=await desk.ready();
-   const {base,...receipt}=rec;
+   const {base,syncFailure,...receipt}=rec;
+   if(confirmed){
+     print({id,turns:turns.length,duplicate:true,synced:true,complete:rec.complete,replyValid:rec.replyValid,configurationVerified:rec.configurationVerified,usage:rec.usage});
+     if(!rec.complete)process.exitCode=2;
+     return;
+   }
    Object.assign(receipt,{synced:true,complete:rec.replyValid && rec.configurationVerified,turns:turns.length,title:row.title,desktopModel:row.requestedModel});
    saveReceipt(receipt);
-   print({...receipt,result});
+   const {baseContext,contextProof,...out}=receipt;
+   print({...out,result});
    if(!receipt.complete){
      console.error('History synced. Reply or model settings unverified. Inspect the receipt. Do not resend.');
      process.exitCode=2;
